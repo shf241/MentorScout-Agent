@@ -2,7 +2,7 @@
 
 ## Overview
 
-- URL: http://127.0.0.1:8765/sample_lab.html
+- URL: http://127.0.0.1:8766/sample_lab.html
 - Page title: Sample AI Systems and Agent Lab
 - Mode: mock LLM, using parsed page signals
 

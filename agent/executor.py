@@ -7,18 +7,18 @@ from datetime import datetime, timezone
 from typing import Any
 
 from agent.llm_client import extract_structured_info
-from agent.reporter import generate_application_brief, generate_report
+from agent.reporter import generate_report
 from config import TRACE_PATH
-from tools.html_parser import parse_html
-from tools.web_fetcher import fetch_webpage
+from skills.skill_registry import SkillRegistry, build_default_registry
 
 
 class AgentExecutor:
-    """Execute planned steps and save a readable JSON trace."""
+    """Execute planned steps through the skill registry and save trace."""
 
-    def __init__(self) -> None:
+    def __init__(self, skill_registry: SkillRegistry | None = None) -> None:
         self.trace: list[dict[str, Any]] = []
         self.errors: list[str] = []
+        self.skill_registry = skill_registry or build_default_registry()
 
     def run(self, plan: list[dict[str, Any]], context: dict[str, Any]) -> dict[str, Any]:
         """Run the fixed plan and persist trace after every step."""
@@ -26,31 +26,18 @@ class AgentExecutor:
 
         for step in plan:
             step_name = step["step_name"]
-            tool_name = step["tool_name"]
+            skill_name = step.get("skill_name", step.get("tool_name", "unknown"))
 
             try:
-                if step_name == "fetch_webpage":
-                    output = fetch_webpage(state["url"])
-                    state["fetched_page"] = output
-                    status = "success" if output.get("ok") else "error"
-                    if not output.get("ok"):
-                        self.errors.append(output.get("error", "Failed to fetch webpage."))
-                    self._record(step_name, tool_name, {"url": state["url"]}, output, status)
-
-                elif step_name == "parse_html":
-                    fetched_page = state.get("fetched_page", {})
-                    output = parse_html(fetched_page.get("html", ""), source_url=state["url"])
-                    state["parsed_page"] = output
-                    status = "success" if output.get("text") else "warning"
-                    if status == "warning":
-                        self.errors.append("Parsed page text is empty or very limited.")
-                    self._record(
-                        step_name,
-                        tool_name,
-                        {"html_length": len(fetched_page.get("html", ""))},
-                        output,
-                        status,
-                    )
+                if step_name == "build_lab_profile":
+                    skill = self.skill_registry.get("LabProfileSkill")
+                    output = skill.run(lab_url=state["url"])
+                    state["lab_profile"] = output.get("lab_profile", {})
+                    state["parsed_page"] = output.get("parsed_page", {})
+                    status = output.get("status", "error")
+                    if status != "success":
+                        self.errors.append(output.get("error", "Lab profile extraction produced a warning."))
+                    self._record(step_name, skill.name, {"lab_url": state["url"]}, output, status)
 
                 elif step_name == "extract_info":
                     output = extract_structured_info(
@@ -60,7 +47,7 @@ class AgentExecutor:
                     state["structured_info"] = output
                     self._record(
                         step_name,
-                        tool_name,
+                        skill_name,
                         {
                             "parsed_title": state.get("parsed_page", {}).get("title"),
                             "profile_length": len(state["user_profile"]),
@@ -78,35 +65,47 @@ class AgentExecutor:
                     )
                     self._record(
                         step_name,
-                        tool_name,
+                        skill_name,
                         {"url": state["url"]},
                         {"path": str(TRACE_PATH.parent / "report.md"), "characters": len(output)},
                         "success",
                     )
 
                 elif step_name == "generate_application_brief":
-                    output = generate_application_brief(
+                    skill = self.skill_registry.get("ApplicationBriefSkill")
+                    output = skill.run(
+                        lab_profile=state.get("lab_profile", {}),
                         structured_info=state.get("structured_info", {}),
                         user_profile=state["user_profile"],
-                        url=state["url"],
                     )
+                    state["application_brief_result"] = output
+                    status = output.get("status", "error")
+                    if status != "success":
+                        self.errors.append(output.get("error", "Application brief skill failed."))
                     self._record(
                         step_name,
-                        tool_name,
-                        {"url": state["url"]},
-                        {"path": str(TRACE_PATH.parent / "application_brief.md"), "characters": len(output)},
-                        "success",
+                        skill.name,
+                        {
+                            "lab_profile_title": state.get("lab_profile", {}).get("title"),
+                            "profile_length": len(state["user_profile"]),
+                        },
+                        {
+                            **output,
+                            "path": str(TRACE_PATH.parent / "application_brief.md"),
+                            "characters": len(output.get("application_brief", "")),
+                        },
+                        status,
                     )
 
                 else:
                     message = f"Unknown step: {step_name}"
                     self.errors.append(message)
-                    self._record(step_name, tool_name, {}, {"error": message}, "error")
+                    self._record(step_name, skill_name, {}, {"error": message}, "error")
 
             except Exception as exc:
                 message = f"{step_name} failed: {exc}"
                 self.errors.append(message)
-                self._record(step_name, tool_name, {}, {"error": str(exc)}, "error")
+                self._record(step_name, skill_name, {}, {"error": str(exc)}, "error")
 
         self._save_trace()
         return {"state": state, "trace": self.trace, "errors": self.errors}
@@ -114,8 +113,8 @@ class AgentExecutor:
     def _record(
         self,
         step_name: str,
-        tool_name: str,
-        tool_input: dict[str, Any],
+        skill_name: str,
+        skill_input: dict[str, Any],
         output: Any,
         status: str,
     ) -> None:
@@ -124,10 +123,11 @@ class AgentExecutor:
             {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "step_name": step_name,
-                "tool_name": tool_name,
-                "input": tool_input,
+                "skill_name": skill_name,
+                "input": skill_input,
                 "output_summary": self._summarize_output(output),
                 "status": status,
+                "error": output.get("error") if isinstance(output, dict) else None,
             }
         )
         self._save_trace()
@@ -150,6 +150,8 @@ class AgentExecutor:
                     summary[key] = value[:10]
                     if len(value) > 10:
                         summary[f"{key}_count"] = len(value)
+                elif isinstance(value, dict):
+                    summary[key] = self._summarize_output(value)
                 else:
                     summary[key] = value
             return summary
