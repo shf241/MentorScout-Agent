@@ -1,0 +1,1 @@
+"""MentorScout Agent package."""

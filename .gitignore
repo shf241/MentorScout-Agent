@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+work/
+outputs/*.md
+outputs/*.json
+!outputs/.gitkeep
+!outputs/sample_trace.json
+!outputs/sample_report.md
+!outputs/sample_application_brief.md
